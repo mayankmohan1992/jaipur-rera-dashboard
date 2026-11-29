@@ -14,10 +14,11 @@ Payload layout (site/data/):
 """
 import gzip
 import json
+import math
 import os
 import re
+import shutil
 import sqlite3
-import statistics
 import time
 from collections import Counter, defaultdict
 
@@ -212,7 +213,10 @@ def load_qpr(pid):
 
 def load_complaints():
     p = os.path.join(AUX, "complaints.json")
-    return json.load(open(p)).get("Data") or [] if os.path.exists(p) else []
+    if not os.path.exists(p):
+        return []
+    with open(p, encoding="utf-8") as fh:
+        return (json.load(fh) or {}).get("Data") or []
 
 
 # --------------------------------------------------------------------------- #
@@ -266,11 +270,19 @@ def build_record(raw):
         plot_groups = inventory(raw.get("plots") or [])
 
     unit_mix = Counter()
-    carpets, sold, unsold, mixed = [], 0, 0, 0
+    carpet_n, carpet_min, carpet_max = 0, None, None
+    carpet_parts = []          # (value, weight): the same weighted mean as expanding
+                               # every unit into a list, without the memory cost
+    sold, unsold, mixed = 0, 0, 0
     for g in unit_groups:
         unit_mix[unit_bucket(g["type"])] += g["n"]
-        if g["carpet"]:
-            carpets.extend([g["carpet"]] * min(g["n"], 4000))
+        c = g["carpet"]
+        if c:
+            w = min(g["n"], 4000)      # cap a single type's weight, as before
+            carpet_n += w
+            carpet_parts.append((c, w))
+            carpet_min = c if carpet_min is None else min(carpet_min, c)
+            carpet_max = c if carpet_max is None else max(carpet_max, c)
         st = g["status"]
         if len(st) == 1:
             s = next(iter(st))
@@ -380,9 +392,10 @@ def build_record(raw):
         "units": total_units,
         "plotCount": plots,
         "unitMix": dict(unit_mix),
-        "carpetMin": round(min(carpets), 1) if carpets else None,
-        "carpetMax": round(max(carpets), 1) if carpets else None,
-        "carpetAvg": round(statistics.fmean(carpets), 1) if carpets else None,
+        "carpetMin": round(carpet_min, 1) if carpet_min is not None else None,
+        "carpetMax": round(carpet_max, 1) if carpet_max is not None else None,
+        "carpetAvg": (round(math.fsum(c * w for c, w in carpet_parts) / carpet_n, 1)
+                      if carpet_n else None),
         "plotMin": round(min(a for a, _ in plot_areas), 1) if plot_areas else None,
         "plotMax": round(max(a for a, _ in plot_areas), 1) if plot_areas else None,
         # QPR is the authority's own per-quarter inventory figure - use it for "sold"
@@ -608,19 +621,140 @@ def coverage(records, field):
 
 
 # --------------------------------------------------------------------------- #
-def main():
-    for p in (OUT, DETAIL):
-        os.makedirs(p, exist_ok=True)
-    for f in os.listdir(DETAIL):
-        os.remove(os.path.join(DETAIL, f))
+# SQLite mirror
+# --------------------------------------------------------------------------- #
+# One column per scalar core field, with a declared affinity. Inferring the type
+# from records[0] made `sold`, `plotMin` and friends TEXT whenever the first
+# project happened to leave them blank, so ORDER BY on those columns sorted
+# lexicographically ("10" < "9") while SUM quietly coerced. The schema is
+# explicit, and write_sqlite() fails loudly if the core record grows a field.
+PROJECT_SCHEMA = [
+    ("id", "INTEGER PRIMARY KEY"),
+    ("name", "TEXT"), ("cat", "TEXT"), ("status", "TEXT"), ("app", "TEXT"),
+    ("regNo", "TEXT"), ("regDate", "TEXT"), ("regYear", "INTEGER"),
+    ("promoter", "TEXT"), ("promoterKey", "TEXT"), ("promoterType", "TEXT"),
+    ("tehsil", "TEXT"), ("village", "TEXT"), ("pin", "TEXT"),
+    ("landArea", "REAL"), ("openSpace", "REAL"),
+    ("saleable", "REAL"), ("builtUp", "REAL"), ("area", "REAL"), ("areaSrc", "TEXT"),
+    ("buildings", "INTEGER"), ("buildingsReported", "INTEGER"),
+    ("bSanctioned", "INTEGER"), ("bUnsanctioned", "INTEGER"), ("blocks", "INTEGER"),
+    ("units", "INTEGER"), ("plotCount", "INTEGER"),
+    ("unitMix", "TEXT"),                       # JSON object: {"2BHK": 24, ...}
+    ("carpetMin", "REAL"), ("carpetMax", "REAL"), ("carpetAvg", "REAL"),
+    ("plotMin", "REAL"), ("plotMax", "REAL"),
+    ("sold", "INTEGER"), ("unsold", "INTEGER"), ("sanctioned", "INTEGER"),
+    ("pctSold", "REAL"), ("constPct", "REAL"),
+    ("qprQuarter", "TEXT"), ("qprQ", "TEXT"), ("qprFiled", "TEXT"),
+    ("qprFilings", "INTEGER"), ("qprEnriched", "INTEGER"),
+    ("aprYear", "TEXT"), ("aprFilings", "INTEGER"),
+    ("isPlotted", "INTEGER"),
+    ("landCost", "REAL"), ("totalCost", "REAL"),
+    ("casesProject", "INTEGER"), ("casesPromoter", "INTEGER"),
+    ("promoterProjects", "INTEGER"),
+    ("docs", "INTEGER"), ("milestones", "INTEGER"),
+    ("completion", "TEXT"), ("revCompletion", "TEXT"), ("startDate", "TEXT"),
+    ("encId", "TEXT"),
+]
 
-    records, details = [], []
+COMPLAINT_COLUMNS = ["no", "title", "respondent", "citizen", "project", "typeId", "statusId",
+                     "matchType", "matchId", "updated", "hearing", "advocate"]
+COMPLAINT_TEXT = {"no", "title", "respondent", "citizen", "project", "matchType",
+                  "updated", "hearing", "advocate"}
+
+PROJECT_INDEXES = [
+    ("ix_projects_cat", "cat"),
+    ("ix_projects_status", "status"),
+    ("ix_projects_tehsil", "tehsil"),
+    ("ix_projects_regYear", "regYear"),
+    ("ix_projects_promoterKey", "promoterKey"),
+    ("ix_projects_regDate", "regDate"),
+]
+
+
+def _db_value(col, v):
+    """Values that need shaping before SQLite sees them."""
+    if col == "unitMix":
+        return json.dumps(v or {}, separators=(",", ":"), ensure_ascii=False)
+    if col == "isPlotted":
+        return 1 if v else 0
+    if col == "regYear":
+        return int(v) if v and str(v).isdigit() else None
+    return v
+
+
+def write_sqlite(path, records, matched, as_of):
+    """Build the downloadable SQLite mirror: explicit types, indexes, no bloat."""
+    cols = [c for c, _ in PROJECT_SCHEMA]
+    if records:
+        unknown = set(records[0]) - set(cols)
+        if unknown:
+            raise SystemExit("build.py: core record fields missing from PROJECT_SCHEMA: "
+                             + ", ".join(sorted(unknown)))
+    if os.path.exists(path):
+        os.remove(path)
+
+    con = sqlite3.connect(path)
+    try:
+        # A one-shot file that is rebuilt from scratch on every run: no journal,
+        # no fsync per row. The pragmas only affect this build, not readers.
+        con.execute("PRAGMA page_size = 4096")
+        con.execute("PRAGMA journal_mode = OFF")
+        con.execute("PRAGMA synchronous = OFF")
+
+        con.execute("CREATE TABLE projects (%s)"
+                    % ", ".join(f'"{c}" {t}' for c, t in PROJECT_SCHEMA))
+        quoted = ",".join(f'"{c}"' for c in cols)
+        con.executemany(f"INSERT INTO projects ({quoted}) VALUES ({','.join('?' * len(cols))})",
+                        ([_db_value(c, r.get(c)) for c in cols] for r in records))
+
+        con.execute("CREATE TABLE complaints (%s)" % ", ".join(
+            f'"{c}" {"TEXT" if c in COMPLAINT_TEXT else "INTEGER"}' for c in COMPLAINT_COLUMNS))
+        con.executemany(
+            "INSERT INTO complaints VALUES (%s)" % ",".join("?" * len(COMPLAINT_COLUMNS)),
+            [(x["no"], x["title"], x["respondent"], x["citizen"], x["project"],
+              x["typeId"], x["statusId"], (x["match"] or {}).get("type"),
+              (x["match"] or {}).get("id"), x["updated"], x["hearing"], x["advocate"])
+             for x in matched])
+
+        for name, col in PROJECT_INDEXES:
+            con.execute(f'CREATE INDEX "{name}" ON projects ("{col}")')
+        con.execute("CREATE INDEX ix_complaints_respondent ON complaints (respondent)")
+        con.execute("CREATE INDEX ix_complaints_match ON complaints (matchType, matchId)")
+
+        con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        con.executemany("INSERT INTO meta VALUES (?, ?)", [
+            ("asOf", as_of), ("district", "Jaipur"), ("districtId", "1077"),
+            ("source", "rera.rajasthan.gov.in (RERA Rajasthan 2.0)"),
+            ("projects", str(len(records))), ("schema", "2"),
+        ])
+        con.execute("PRAGMA user_version = 2")
+        con.execute("ANALYZE")          # sqlite_stat1 so readers' planners use the indexes
+        con.commit()
+        con.execute("VACUUM")           # compact the file before it is published
+    finally:
+        con.close()
+
+
+# --------------------------------------------------------------------------- #
+def main():
+    if os.path.isdir(DETAIL):
+        shutil.rmtree(DETAIL)          # drop detail files for projects that left the register
+    os.makedirs(DETAIL, exist_ok=True)
+    os.makedirs(OUT, exist_ok=True)
+
+    records, n_details = [], 0
     for f in sorted(x for x in os.listdir(RAW) if x.endswith(".json.gz") and not x.startswith("_")):
         with gzip.open(os.path.join(RAW, f), "rt", encoding="utf-8") as fh:
             try:
                 core, det = build_record(json.load(fh))
+                # Write the detail now and keep only the core record in memory:
+                # 2,400 detail dicts add hundreds of MB and are never read again here.
+                path = os.path.join(DETAIL, f"{det['id']}.json")
+                with open(path + ".tmp", "w", encoding="utf-8") as out:
+                    json.dump(det, out, separators=(",", ":"), ensure_ascii=False)
+                os.replace(path + ".tmp", path)
                 records.append(core)
-                details.append(det)
+                n_details += 1
             except Exception as e:  # noqa: BLE001
                 print("skip", f, e)
     records.sort(key=lambda r: (r["name"] or "").lower())
@@ -632,34 +766,12 @@ def main():
     agents = []
     ap = os.path.join(AUX, "agents.json")
     if os.path.exists(ap):
-        agents = json.load(open(ap)).get("Data") or []
+        with open(ap, encoding="utf-8") as fh:
+            agents = (json.load(fh) or {}).get("Data") or []
 
     proms = promoter_rows(records)
 
-    # per-project detail files
-    for det in details:
-        with open(os.path.join(DETAIL, f"{det['id']}.json"), "w", encoding="utf-8") as fh:
-            json.dump(det, fh, separators=(",", ":"), ensure_ascii=False)
-
-    # SQLite mirror
-    db_path = os.path.join(OUT, "jaipur_rera.db")
-    if os.path.exists(db_path):
-        os.remove(db_path)
-    con = sqlite3.connect(db_path)
-    cols = list(records[0].keys()) if records else []
-    con.execute("CREATE TABLE projects (%s)" % ",".join(
-        f'"{c}" {"TEXT" if isinstance(records[0][c], str) or records[0][c] is None else "REAL"}'
-        for c in cols if c != "unitMix"))
-    keep = [c for c in cols if c != "unitMix"]
-    con.executemany(f'INSERT INTO projects VALUES ({",".join("?" * len(keep))})',
-                    [[r.get(c) for c in keep] for r in records])
-    con.execute("CREATE TABLE complaints (no TEXT, respondent TEXT, project TEXT, typeId INT,"
-                " statusId INT, matchType TEXT, matchId INT)")
-    con.executemany("INSERT INTO complaints VALUES (?,?,?,?,?,?,?)",
-                    [(x["no"], x["respondent"], x["project"], x["typeId"], x["statusId"],
-                      (x["match"] or {}).get("type"), (x["match"] or {}).get("id")) for x in matched])
-    con.commit()
-    con.close()
+    as_of = time.strftime("%Y-%m-%dT%H:%M:%S")
 
     totals = {
         "projects": len(records),
@@ -679,7 +791,7 @@ def main():
     }
 
     meta = {
-        "asOf": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "asOf": as_of,
         "district": "Jaipur",
         "districtId": 1077,
         "source": "rera.rajasthan.gov.in (RERA Rajasthan 2.0)",
@@ -716,12 +828,17 @@ def main():
 
     def dump(name, obj, compact=True):
         path = os.path.join(OUT, name)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(obj, f, separators=(",", ":"), ensure_ascii=False) if compact \
-                else json.dump(obj, f, indent=1, ensure_ascii=False)
+        with open(path, "w", encoding="utf-8") as fh:
+            if compact:
+                json.dump(obj, fh, separators=(",", ":"), ensure_ascii=False)
+            else:
+                json.dump(obj, fh, indent=1, ensure_ascii=False)
         print(f"  {name:18s} {os.path.getsize(path)/1024:9.1f} KB")
 
     print("writing site/data/")
+    db_path = os.path.join(OUT, "jaipur_rera.db")
+    write_sqlite(db_path, records, matched, as_of)
+    print(f"  {'jaipur_rera.db':18s} {os.path.getsize(db_path)/1024:9.1f} KB")
     dump("meta.json", meta, False)
     dump("projects.json", records)
     dump("promoters.json", proms)
@@ -730,7 +847,7 @@ def main():
                           "approved": dt(a.get("ApprovedOn"))} for a in agents])
     dump("timeseries.json", timeseries(records))
     print(f"projects={len(records)} promoters={len(proms)} complaints(matched)={len(matched)} "
-          f"agents={len(agents)} detail_files={len(details)}")
+          f"agents={len(agents)} detail_files={n_details}")
 
 
 if __name__ == "__main__":

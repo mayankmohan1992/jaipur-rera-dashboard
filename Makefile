@@ -1,18 +1,28 @@
-.PHONY: all crawl aux build serve clean
+PYTHON ?= python3
+.PHONY: all crawl aux qpr build verify serve publish clean
 
 all: crawl aux build
 
 crawl:
-	python3 pipeline/crawl.py
+	$(PYTHON) pipeline/crawl.py
 
 aux:
-	python3 pipeline/fetch_aux.py
+	$(PYTHON) pipeline/fetch_aux.py
+
+qpr:
+	$(PYTHON) pipeline/fetch_qpr.py
 
 build:
-	python3 pipeline/build.py
+	$(PYTHON) pipeline/build.py
+
+verify:
+	$(PYTHON) pipeline/verify.py
 
 serve: build
-	cd site && python3 -m http.server 8777
+	cd site && $(PYTHON) -m http.server 8777
+
+publish: verify
+	./scripts/publish.sh
 
 clean:
-	rm -rf raw site/data
+	rm -rf raw raw_qpr site/data

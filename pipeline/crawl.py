@@ -14,6 +14,7 @@ Data path (reverse engineered from the Angular bundle, see docs/API.md):
 
 Output: raw/<ProjectId>.json.gz - one trimmed record per project, resumable.
 """
+import argparse
 import gzip
 import json
 import os
@@ -31,8 +32,16 @@ RAW = os.path.join(ROOT, "raw")
 
 API = "https://reraapi.rajasthan.gov.in/api/web/Home"
 MVC = "https://reraapp.rajasthan.gov.in/HomeWebsite"
-API_KEY = "MySuperSecretApiKey_123"
+
+# The portal's own web client ships this key in its public JavaScript bundle (see
+# docs/API.md), so it is not a secret of ours. It stays overridable so a deployment
+# can rotate it without a code change, and so the rest of the pipeline imports it
+# from here rather than repeating the literal.
+API_KEY = os.environ.get("RERA_API_KEY", "MySuperSecretApiKey_123")
 DISTRICT_JAIPUR = 1077
+
+# The portal is slow and occasionally takes minutes to answer. Overridable for tests.
+TIMEOUT = int(os.environ.get("RERA_TIMEOUT", "180"))
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
@@ -53,6 +62,13 @@ def log(*a):
         print(*a, flush=True)
 
 
+def _retryable(err):
+    """4xx is the portal saying no; only 408/425/429 are worth another call."""
+    if isinstance(err, urllib.error.HTTPError):
+        return err.code in (408, 425, 429) or err.code >= 500
+    return True
+
+
 def _request(url, data=None, tries=4):
     body = json.dumps(data).encode() if data is not None else None
     h = dict(HEADERS)
@@ -64,12 +80,14 @@ def _request(url, data=None, tries=4):
         try:
             req = urllib.request.Request(url, data=body, headers=h,
                                          method="POST" if data is not None else "GET")
-            with urllib.request.urlopen(req, timeout=180) as r:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
                 return json.loads(r.read().decode("utf-8", "replace"))
         except Exception as e:  # noqa: BLE001 - retry everything network-ish
             last = e
+            if not _retryable(e):
+                break
             time.sleep((2 ** attempt) * 1.5 + random.random())
-    raise RuntimeError(f"{url} failed after {tries} tries: {last}")
+    raise RuntimeError(f"{url} failed: {last}")
 
 
 # --------------------------------------------------------------------------- #
@@ -283,49 +301,70 @@ def fetch_project(master_row):
     return "ok"
 
 
-def main():
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Fetch every Jaipur project's forms into raw/<id>.json.gz")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="fetch at most N uncached projects (smoke test)")
+    ap.add_argument("--workers", type=int, default=int(os.environ.get("WORKERS", "12")),
+                    help="parallel requests (the portal throttles above ~16)")
+    a = ap.parse_args(argv)
+
     os.makedirs(RAW, exist_ok=True)
-    workers = int(os.environ.get("WORKERS", "12"))
     master = fetch_master()
     log(f"master list: {len(master)} Jaipur projects")
-    with open(os.path.join(ROOT, "raw", "_master.json"), "w") as f:
-        json.dump(master, f)
+    master_path = os.path.join(RAW, "_master.json")
+    tmp = master_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(master, f, separators=(",", ":"))
+    os.replace(tmp, master_path)          # never leave a half-written master list
 
     todo = [m for m in master if not os.path.exists(os.path.join(RAW, f"{m['Id']}.json.gz"))]
-    log(f"to fetch: {len(todo)}  (cache hits: {len(master) - len(todo)})")
+    cached = len(master) - len(todo)
+    if a.limit:
+        todo = todo[:a.limit]
+    log(f"to fetch: {len(todo)}  (cache hits: {cached})")
 
     ok = err = skip = 0
     errors = []
     t0 = time.time()
     lock = threading.Lock()
 
-    def run(row):
-        nonlocal ok, err, skip
-        for attempt in range(3):
-            try:
-                r = fetch_project(row)
+    def make_runner(total, phase):
+        done = 0
+
+        def run(row):
+            nonlocal ok, err, skip, done
+            for attempt in range(3):
+                try:
+                    r = fetch_project(row)
+                except Exception as e:  # noqa: BLE001
+                    if attempt == 2:
+                        with lock:
+                            err += 1
+                            done += 1
+                            errors.append({"id": row["Id"], "name": row["ProjectName"],
+                                           "error": str(e)[:200]})
+                            log(f"  FAIL {row['Id']} {row['ProjectName']}: {str(e)[:120]}")
+                    else:
+                        time.sleep(2 * (attempt + 1))
+                    continue
                 with lock:
                     if r == "ok":
                         ok += 1
                     else:
                         skip += 1
-                    n = ok + err + skip
-                    if n % 25 == 0:
-                        rate = n / max(time.time() - t0, 1e-6)
-                        eta = (len(todo) - n) / rate / 60 if rate else 0
-                        log(f"  {n}/{len(todo)}  ok={ok} err={err}  {rate:.1f}/s  eta {eta:.1f}m")
+                    done += 1
+                    if done % 25 == 0:
+                        rate = done / max(time.time() - t0, 1e-6)
+                        eta = (total - done) / rate / 60 if rate else 0
+                        log(f"  [{phase}] {done}/{total}  ok={ok} err={err}  "
+                            f"{rate:.1f}/s  eta {eta:.1f}m")
                 return
-            except Exception as e:  # noqa: BLE001
-                if attempt == 2:
-                    with lock:
-                        err += 1
-                        errors.append({"id": row["Id"], "name": row["ProjectName"], "error": str(e)[:200]})
-                        log(f"  FAIL {row['Id']} {row['ProjectName']}: {str(e)[:120]}")
-                else:
-                    time.sleep(2 * (attempt + 1))
 
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        list(ex.map(run, todo))
+        return run
+
+    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
+        list(ex.map(make_runner(len(todo), "fetch"), todo))
 
     # second chance: transient 5xx / socket resets are common on this host
     if errors:
@@ -335,17 +374,23 @@ def main():
         if retry:
             log(f"retrying {len(retry)} failures with lower concurrency")
             errors.clear()
-            err = 0
-            with ThreadPoolExecutor(max_workers=max(2, workers // 3)) as ex:
-                list(ex.map(run, retry))
+            with ThreadPoolExecutor(max_workers=max(2, a.workers // 3)) as ex:
+                list(ex.map(make_runner(len(retry), "retry"), retry))
 
     got = len([f for f in os.listdir(RAW) if f.endswith(".json.gz")])
+    if a.limit:
+        log(f"limited run: {ok} fetched, {err} failed, {skip} skipped")
+        return 0 if not err else 1
+
     rate_err = 1 - got / max(len(master), 1)
     log(f"done: {got}/{len(master)} projects fetched in {(time.time()-t0)/60:.1f} min "
         f"({rate_err*100:.2f}% missing)")
+
     if errors:
-        with open(os.path.join(ROOT, "raw", "_errors.json"), "w") as f:
+        path = os.path.join(RAW, "_errors.json")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(errors, f, indent=1)
+        os.replace(path + ".tmp", path)
         log(f"{len(errors)} failures recorded in raw/_errors.json")
     # Fail the run only if the loss is material - a handful of 500s from the portal
     # should not block publishing a 99%-complete dataset.
@@ -353,5 +398,5 @@ def main():
 
 
 if __name__ == "__main__":
-    import urllib.parse  # noqa: E402
     sys.exit(main())
+

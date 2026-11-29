@@ -21,16 +21,16 @@ import argparse
 import json
 import os
 import socket
-import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
 
+from crawl import API_KEY as KEY
+
 HOST = "reraapi.rajasthan.gov.in"
 PORT = 443
 PROBE = f"https://{HOST}/api/web/Home/GetVisitorCount/GetVisitorCount"
-KEY = "MySuperSecretApiKey_123"
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 

@@ -41,13 +41,12 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+from crawl import MVC, UA
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RAW = os.path.join(ROOT, "raw")
 OUT = os.path.join(ROOT, "raw_qpr")
-MVC = "https://reraapp.rajasthan.gov.in/HomeWebsite"
 
-UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
 HEADERS = {"User-Agent": UA, "Accept": "application/json, text/plain, */*",
            "Referer": "https://rera.rajasthan.gov.in/"}
 
@@ -65,7 +64,9 @@ def _get(url, tries=4):
             with urllib.request.urlopen(req, timeout=90) as f:
                 return json.loads(f.read().decode("utf-8", "replace"))
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as e:
-            if i == tries - 1:
+            # a 404/410 will not become a 200 on the next try
+            if i == tries - 1 or (isinstance(e, urllib.error.HTTPError)
+                                  and e.code not in (408, 425, 429) and e.code < 500):
                 raise
             time.sleep(1.5 * (i + 1) + random.random())
 
@@ -132,11 +133,13 @@ def fetch_quarter(enc_p, enc_q, pt):
 
 
 def work(args):
+    global _done, _err
     path, all_quarters = args
     pid = os.path.basename(path).split(".")[0]
     out_path = os.path.join(OUT, f"{pid}.json.gz")
     try:
-        d = json.load(gzip.open(path, "rt"))
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            d = json.load(fh)
         rows = ((d.get("dtls") or {}).get("qpr") or [])
         # skip only when the cache already holds everything this run would fetch -
         # otherwise a --all pass would silently reuse a latest-only file
@@ -146,20 +149,21 @@ def work(args):
         newest = quarter_code(quarter_of(max(rows, key=lambda r: num(r.get("QuaterID")) or 0))) if rows else None
         if os.path.exists(out_path) and rows:
             try:
-                cached = json.load(gzip.open(out_path, "rt")).get("rows") or []
+                with gzip.open(out_path, "rt", encoding="utf-8") as fh:
+                    cached = (json.load(fh) or {}).get("rows") or []
                 have = len(cached)
                 cached_newest = quarter_code((cached[0] or {}).get("quarter")) if cached else None
             except Exception:                                   # noqa: BLE001
                 have, cached_newest = 0, None
             if have >= want and cached_newest == newest:
                 with _lock:
-                    globals()["_done"] += 1
+                    _done += 1
                     if _done % 200 == 0:
                         print(f"  [{_done}/{_total}] cache complete", flush=True)
                 return
         elif os.path.exists(out_path) and not rows:
             with _lock:
-                globals()["_done"] += 1
+                _done += 1
             return
         if not rows:
             payload = {"projectId": int(pid), "rows": [], "note": "no QPR filed"}
@@ -179,12 +183,12 @@ def work(args):
             f.write(data)
         os.replace(tmp, out_path)
         with _lock:
-            globals()["_done"] += 1
+            _done += 1
             if _done % 100 == 0:
                 print(f"  [{_done}/{_total}] ok", flush=True)
     except Exception as e:                                   # noqa: BLE001
         with _lock:
-            globals()["_err"] += 1
+            _err += 1
             print(f"  ERR {pid}: {type(e).__name__} {e}", flush=True)
 
 
@@ -207,10 +211,14 @@ def main():
     t0 = time.time()
     print(f"{len(files)} projects, {'all quarters' if a.all else 'latest quarter only'}, "
           f"{a.workers} workers -> {OUT}")
-    with ThreadPoolExecutor(max_workers=a.workers) as ex:
+    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
         list(ex.map(work, [(f, a.all) for f in files]))
-    print(f"done ok={_done - _err} err={_err} in {time.time() - t0:.0f}s")
-    return 1 if _err else 0
+    rate_err = 1 - _done / max(_total, 1)
+    print(f"done processed={_done} err={_err} ({rate_err*100:.1f}% missing) "
+          f"in {time.time() - t0:.0f}s")
+    # A burst of resets should not throw away a nearly complete cache, and a
+    # 3% hole would show up as missing Sold/Unsold figures. Same rule as crawl.py.
+    return 1 if rate_err > 0.03 else 0
 
 
 if __name__ == "__main__":
