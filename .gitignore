@@ -1,6 +1,14 @@
 # generated data — never committed (the Action rebuilds and deploys it as a Pages artifact)
 raw/
+raw_qpr/
 site/data/
+*.db
+
+# scratch exports / old built bundles from before the site/ split — keep them out
+/*.json
+/*.log
+/index.html
+/js/
 
 # python
 __pycache__/
@@ -9,4 +17,3 @@ __pycache__/
 
 # os
 .DS_Store
-raw_qpr/
