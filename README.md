@@ -54,6 +54,7 @@ cd jaipur-rera-dashboard
 
 python3 pipeline/crawl.py       # ~2,400 projects x 2 requests -> raw/*.json.gz
 python3 pipeline/fetch_aux.py   # complaints + agents
+python3 pipeline/fetch_qpr.py   # quarterly filings -> raw_qpr/ (Sold/Unsold, QPR tab)
 python3 pipeline/build.py       # raw/ -> site/data/*.json + site/data/jaipur_rera.db
 
 cd site && python3 -m http.server 8777
@@ -63,8 +64,11 @@ open http://localhost:8777
 No dependencies. Python 3.9+ and a browser. Everything is stdlib: `urllib`, `gzip`, `json`,
 `sqlite3`, `concurrent.futures`.
 
-Environment knobs for the crawler: `WORKERS` (default 12; the portal throttles hard above ~16)
-and the standard `HTTPS_PROXY` if you need to route through a proxy.
+Environment knobs for the crawler: `WORKERS` (default 12; the portal throttles hard above ~16),
+`RERA_TIMEOUT` (seconds per request, default 180) and the standard `HTTPS_PROXY` if you need to
+route through a proxy. `RERA_API_KEY` overrides the portal's public web key (which ships in its
+own JavaScript bundle) without a code change. `crawl.py --limit N` fetches only N uncached
+projects, which is the quickest way to smoke-test a change against the live portal.
 
 ---
 
@@ -74,10 +78,15 @@ and the standard `HTTPS_PROXY` if you need to route through a proxy.
 pipeline/
   crawl.py         master list + per-project deep fetch (resumable, threaded)
   fetch_aux.py     statewide complaint register, Jaipur agent register
+  fetch_qpr.py     quarterly progress reports (booked / unsold, construction %)
   build.py         normalise -> SQLite + static JSON payloads
+  verify.py        the publish gate: row counts, QPR cache, SQLite integrity
+  preflight.py     can this machine reach the portal at all?
+  place-aliases.json  curated same-village spellings
 site/
   index.html       single page
   app.js           filtering, aggregation, charts, detail modal (no framework)
+  theme.js         applies a stored dark choice before first paint
   style.css        paper/ink editorial theme, self-hosted type, dense tabular layout
   fonts/           Public Sans (variable) + Spectral, 73 KB total, no CDN
                    light theme by default; the header toggle stores a dark choice in localStorage
@@ -87,9 +96,13 @@ docs/
   API.md           the reverse-engineered API: endpoints, payloads, auth, quirks
   DATA-DICTIONARY.md  every field, its meaning and its provenance
   METHOD.md        how units and plots are counted, and why that is the hard part
+  RUNNER.md        running the refresh on a machine you own
+scripts/
+  refresh.sh       preflight -> crawl -> aux -> QPR -> build -> verify -> publish
+  publish.sh       push site/ to gh-pages (shared by local runs and both workflows)
 .github/workflows/
   refresh.yml      reachability probe -> crawl -> build -> publish to gh-pages
-  refresh.sh       the only path that can crawl: local/timer run, then publish
+  refresh-selfhosted.yml  the same flow on a runner with Indian egress
 ```
 
 Generated data is deliberately **not** committed: the workflow builds it and deploys it as a
@@ -141,12 +154,20 @@ This is the part that lies quietly, so it is documented rather than assumed
 - Deep detail is lazy: `data/detail/<id>.json` is fetched only when a project is opened.
 - Units toggle between m² and ft²; the portal is native m².
 - Export CSV exports exactly the current selection, not the whole dataset.
-- `site/data/jaipur_rera.db` is a SQLite mirror for anyone who wants to run their own SQL:
+- `site/data/jaipur_rera.db` is a SQLite mirror for anyone who wants to run their own SQL. Every
+  core field is a typed column (`INTEGER`/`REAL`/`TEXT`) — never inferred from the first row — and
+  the table carries indexes on `cat`, `status`, `tehsil`, `regYear`, `promoterKey` and `regDate`,
+  with `unitMix` kept as a JSON column and a small `meta` table holding the as-of stamp:
 
 ```sql
 SELECT promoter, COUNT(*) n, SUM(saleable) sqm, SUM(totalCost) cost
 FROM projects WHERE cat='Group Housing' AND regYear='2026'
 GROUP BY promoter ORDER BY sqm DESC LIMIT 20;
+
+-- unit mix straight out of SQLite's JSON functions
+SELECT name, json_extract(unitMix, '$."2BHK"') AS two_bhk
+FROM projects WHERE json_extract(unitMix, '$."2BHK"') > 0
+ORDER BY two_bhk DESC LIMIT 10;
 ```
 
 ---
@@ -172,8 +193,9 @@ The pipeline therefore runs where Indian egress exists, and publishing is a plai
 3. `fetch_aux.py` — complaint + agent registers.
 4. `build.py` — normalises into `site/data/`.
 5. `verify.py` — refuses to publish a short dataset (row-count vs master, promoter floor,
-   registration dates present, detail-file coverage).
-6. Force-pushes `site/` to the `gh-pages` branch, which is what Pages serves.
+   registration dates present, detail-file coverage, SQLite integrity and row count).
+6. `scripts/publish.sh` — force-pushes `site/` to the `gh-pages` branch, which is what Pages
+   serves, stamping the CSS/JS URLs so a deploy is never masked by the Pages edge cache.
 
 Daily at 06:30 IST via a systemd user timer:
 
@@ -207,6 +229,18 @@ run of `scripts/refresh.sh` or of the self-hosted job; the page says so in a red
 `meta.json` is more than three days old.
 
 ---
+
+## Security notes
+
+- The page is static and ships a strict `Content-Security-Policy`: `script-src 'self'`, no inline
+  scripts and no inline event handlers. It can only fetch its own `data/` payloads.
+- Every value read from the portal is escaped before it reaches `innerHTML`; the CSV export uses
+  RFC 4180 quoting rather than HTML escaping, so exported fields are not mangled.
+- The repository holds no secrets. The RERA key is the portal's own public web key (it ships in
+  the portal's JavaScript bundle) and is overridable with `RERA_API_KEY`. CI passes
+  `GITHUB_TOKEN` through a step environment rather than writing it into a runner-wide git config,
+  and every Action is pinned to a commit SHA.
+- Generated data (`raw/`, `raw_qpr/`, `site/data/`) and old scratch exports stay untracked.
 
 ## Caveats
 

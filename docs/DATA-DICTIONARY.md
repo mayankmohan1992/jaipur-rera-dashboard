@@ -114,6 +114,11 @@ the filing, often blank) · `typeId` (1/2/3) · `statusId` (numeric stage, no pu
 
 ## G. `data/jaipur_rera.db`
 
-SQLite mirror. Table `projects` has every scalar core field as a column (`unitMix` excluded —
-it is a JSON object); table `complaints` has `no, respondent, project, typeId, statusId,
-matchType, matchId`.
+SQLite mirror for direct SQL. Table `projects` has one typed column per scalar core field
+(`INTEGER` / `REAL` / `TEXT` as appropriate, with `id` as the primary key) and indexes on `cat`,
+`status`, `tehsil`, `regYear`, `promoterKey` and `regDate`. `unitMix` is a JSON text column, so
+`json_extract(unitMix, '$."2BHK"')` works. Table `complaints` carries `no, title, respondent,
+citizen, project, typeId, statusId, matchType, matchId, updated, hearing, advocate`, indexed on
+`respondent` and `(matchType, matchId)`. Table `meta` holds `asOf`, `district`, `source` and the
+schema version. Types are declared explicitly — a column is not typed by whichever value the
+first project happened to file.
