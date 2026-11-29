@@ -44,32 +44,33 @@ jobs:
     timeout-minutes: 300
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Toolchain
         run: |
           python3 --version
           git --version
 
-      - name: Let the publish step push with this job's token
-        run: |
-          git config --global url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
-          git config --global user.name  "rera-refresh-bot"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
       - name: Crawl, enrich, build, verify, publish
+        env:
+          # The token reaches publish.sh through the environment and dies with the
+          # step. It is never written into a global git config that would outlive
+          # this job on a shared runner.
+          PUBLISH_URL: https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
+          PUBLISH_NAME: rera-refresh-bot
+          PUBLISH_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: ./scripts/refresh.sh
 
       - name: Ledger
         if: always()
         run: |
-          {
-            echo "### Jaipur RERA refresh (self-hosted)"
-            echo ""
-            if [ -f site/data/meta.json ]; then
-              python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          echo "### Jaipur RERA refresh (self-hosted)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f site/data/meta.json ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
           m = json.load(open('site/data/meta.json'))
           t = m['totals']
@@ -77,7 +78,6 @@ jobs:
           print(f"- projects: {t['projects']} · booked {t.get('sold')} · unsold {t.get('unsold')}")
           print(f"- QPR: {m['coverage']['qprQ']['n']} projects with a filing")
           PY
-            else
-              echo "no payload produced — the crawl did not finish"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "no payload produced — the crawl did not finish" >> "$GITHUB_STEP_SUMMARY"
+          fi

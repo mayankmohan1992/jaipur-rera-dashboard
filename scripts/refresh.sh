@@ -71,27 +71,6 @@ if [ "$PUSH" = "0" ]; then
 fi
 
 say "publish site/ -> $BRANCH"
-pub=$(mktemp -d)
-trap 'rm -rf "$pub"' EXIT
-cp -r site/. "$pub"/
-touch "$pub/.nojekyll"                    # no Jekyll pass, files serve as-is
-
-# Pages caches css/js at the edge for ten minutes, so a deploy can look like a
-# no-op. Stamp the asset URLs with the publish time and the cache follows.
-stamp=$(date -u +%Y%m%d%H%M)
-sed -i "s|href=\"style.css\"|href=\"style.css?v=$stamp\"|; s|src=\"app.js\"|src=\"app.js?v=$stamp\"|" \
-  "$pub/index.html"
-grep -q "style.css?v=$stamp" "$pub/index.html" || { echo "asset cache-bust failed" >&2; exit 1; }
-
-(
-  cd "$pub"
-  git init -q
-  git checkout -q -b "$BRANCH"
-  git config user.name  "$(git -C "$ROOT" config user.name  || echo 'Mayank Mohan')"
-  git config user.email "$(git -C "$ROOT" config user.email || echo 'er.mayankmohan@gmail.com')"
-  git add -A
-  git commit -qm "publish $(ts) from $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo local)"
-  git push -f "$(git -C "$ROOT" remote get-url origin)" "HEAD:$BRANCH"
-)
+"$ROOT/scripts/publish.sh"
 
 say "published — https://mayankmohan1992.github.io/jaipur-rera-dashboard/"

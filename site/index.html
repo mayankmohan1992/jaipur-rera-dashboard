@@ -2,17 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Jaipur RERA Dashboard — every registered project in Jaipur district</title>
 <meta name="description" content="A register of every RERA-registered real-estate project in Jaipur district: promoters, categories, areas, units, buildings and cases, read from the Rajasthan RERA public API.">
 <link rel="preload" href="fonts/public-sans-var.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/spectral-600.woff2" as="font" type="font/woff2" crossorigin>
-<script>
-  /* Light is the default. Only a reader who chose dark before gets dark, and it
-     has to be applied before first paint or the page flashes. */
-  try { if (localStorage.getItem('jr-theme') === 'dark') document.documentElement.dataset.theme = 'dark'; }
-  catch (e) {}
-</script>
+<script src="theme.js"></script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -251,7 +248,7 @@
       <h3>How to read this register</h3>
       <p class="mini dim" style="margin:0 0 10px;max-width:78ch">
         Every figure comes from the JSON endpoints behind
-        <a href="https://rera.rajasthan.gov.in/" target="_blank" rel="noopener">rera.rajasthan.gov.in</a>:
+        <a href="https://rera.rajasthan.gov.in/" target="_blank" rel="noopener noreferrer">rera.rajasthan.gov.in</a>:
         the project master list, each project's Form-A and Form-B payload, the unit and plot inventory,
         the cost estimate, the document register and the statewide complaint register. Nothing is read out
         of PDFs — approval letters, sanctioned plans and drawings are excluded.
