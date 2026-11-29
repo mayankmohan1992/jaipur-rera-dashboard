@@ -14,18 +14,27 @@ from crawl import _request, API, DISTRICT_JAIPUR, ROOT
 AUX = os.path.join(ROOT, "raw", "aux")
 
 
+def dump(path, obj):
+    """Write atomically: a killed run must not leave a truncated register that
+    build.py would then read as empty (or fail to parse)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
 def main():
     os.makedirs(AUX, exist_ok=True)
 
     agents = _request(f"{API}/GetAgents", {"districtId": DISTRICT_JAIPUR, "tehsilId": 0,
                                            "agentName": "", "registrationNo": ""})
-    json.dump(agents, open(os.path.join(AUX, "agents.json"), "w"))
+    dump(os.path.join(AUX, "agents.json"), agents)
     print("agents:", len(agents.get("Data") or []))
 
     complaints = _request(f"{API}/GetComplaintDetailsWebsite", {
         "compalaint_no": "", "complainant": "", "complaint_status": "",
         "respondent_name": "", "ComplaintTypeId": 0, "actionType": "Complaint"})
-    json.dump(complaints, open(os.path.join(AUX, "complaints.json"), "w"))
+    dump(os.path.join(AUX, "complaints.json"), complaints)
     print("complaints:", len(complaints.get("Data") or []))
 
     for action in ("Appeal", "Order"):
@@ -33,22 +42,19 @@ def main():
             d = _request(f"{API}/GetComplaintDetailsWebsite", {
                 "compalaint_no": "", "complainant": "", "complaint_status": "",
                 "respondent_name": "", "ComplaintTypeId": 0, "actionType": action})
-            json.dump(d, open(os.path.join(AUX, f"complaints_{action.lower()}.json"), "w"))
+            dump(os.path.join(AUX, f"complaints_{action.lower()}.json"), d)
             print(f"{action}:", len(d.get("Data") or []))
-        except Exception as e:  # noqa: BLE001
-            print(f"{action}: failed {e}")
+        except Exception as e:  # noqa: BLE001 - optional register
+            print(f"{action}: unavailable ({e})")
 
-    # status lookup for complaints
-    for url in (f"{API}/GetDDl_StatusForGrievance", f"{API}/Common/GetComponentsNew?parentId=18&typeId=2"):
-        try:
-            if "GetComponents" in url:
-                continue
-            d = _request(url)
-            json.dump(d, open(os.path.join(AUX, "complaint_status_master.json"), "w"))
-            print("status master:", str(d)[:200])
-            break
-        except Exception as e:  # noqa: BLE001
-            print("status master failed", e)
+    # Status lookups for the complaint register; the portal 404s this endpoint
+    # today, and build.py does not need it, so a failure is reported and ignored.
+    try:
+        d = _request(f"{API}/GetDDl_StatusForGrievance")
+        dump(os.path.join(AUX, "complaint_status_master.json"), d)
+        print("status master:", str(d)[:200])
+    except Exception as e:  # noqa: BLE001
+        print("status master unavailable:", e)
 
 
 if __name__ == "__main__":

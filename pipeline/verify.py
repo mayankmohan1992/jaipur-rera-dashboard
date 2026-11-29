@@ -11,6 +11,7 @@ Exit 0 = publish, exit 1 = refuse and keep the last good build.
 """
 import json
 import os
+import sqlite3
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,8 +36,10 @@ def main():
         if os.path.getsize(p) < 64:
             die(f"{f} is {os.path.getsize(p)} bytes")
 
-    meta = json.load(open(os.path.join(DATA, "meta.json")))
-    proj = json.load(open(os.path.join(DATA, "projects.json")))
+    with open(os.path.join(DATA, "meta.json"), encoding="utf-8") as fh:
+        meta = json.load(fh)
+    with open(os.path.join(DATA, "projects.json"), encoding="utf-8") as fh:
+        proj = json.load(fh)
     t = meta.get("totals") or {}
 
     for k in MIN_FIELDS:
@@ -75,10 +78,36 @@ def main():
     if n_detail and n_detail < len(proj) * 0.9:
         die(f"only {n_detail} detail files for {len(proj)} projects")
 
+    # The SQLite mirror is a published artefact too: catch a truncated or
+    # unindexed file here rather than in someone's first query.
+    check_database(os.path.join(DATA, "jaipur_rera.db"), len(proj))
+
     size = sum(os.path.getsize(os.path.join(dp, f))
                for dp, _, fns in os.walk(DATA) for f in fns)
-    print(f"detail_files={n_detail}  payload={size/1048576:.1f} MB")
+    print(f"detail_files={n_detail}  db_rows={len(proj)}  payload={size/1048576:.1f} MB")
     print("dataset checks passed")
+
+
+def check_database(db, n_projects):
+    if not os.path.exists(db):
+        die("jaipur_rera.db missing")
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        try:
+            check = con.execute("PRAGMA quick_check").fetchone()[0]
+            n_db = con.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+            n_idx = con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                                "AND name LIKE 'ix_%'").fetchone()[0]
+        except sqlite3.DatabaseError as e:
+            die(f"jaipur_rera.db is not a readable SQLite file: {e}")
+        if check != "ok":
+            die(f"jaipur_rera.db failed its integrity check: {check}")
+        if n_db != n_projects:
+            die(f"jaipur_rera.db has {n_db} projects but projects.json has {n_projects}")
+        if n_idx < 5:
+            die(f"jaipur_rera.db has only {n_idx} indexes — the schema is not the one build.py writes")
+    finally:
+        con.close()
 
 
 if __name__ == "__main__":
