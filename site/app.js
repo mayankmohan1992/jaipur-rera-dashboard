@@ -30,9 +30,21 @@ const state = {
 
 let META = null, PROJECTS = [], PROMOTERS = [], COMPLAINTS = [], AGENTS = null;
 const detailCache = new Map();
+const DETAIL_CACHE_MAX = 40;                 // ~40 detail payloads, not all 2,400
+let projectsById = new Map();
 
 /* ------------------------------------------------------------------ format */
-const nf = (d = 0) => new Intl.NumberFormat('en-IN', { maximumFractionDigits: d, minimumFractionDigits: 0 });
+// Intl.NumberFormat is expensive to construct and these are called thousands of
+// times per render, so build each precision once.
+const _nfCache = new Map();
+function nf(d = 0) {
+  let f = _nfCache.get(d);
+  if (!f) {
+    f = new Intl.NumberFormat('en-IN', { maximumFractionDigits: d, minimumFractionDigits: 0 });
+    _nfCache.set(d, f);
+  }
+  return f;
+}
 function n0(v) { return v == null || isNaN(v) ? '–' : nf(0).format(Math.round(v)); }
 function n1(v) { return v == null || isNaN(v) ? '–' : nf(1).format(v); }
 function area(v, dp = 0) {
@@ -127,12 +139,24 @@ async function boot() {
     $('#main').innerHTML = '<div class="empty">Failed to load data: ' + esc(e.message) + '</div>';
     return;
   }
+  indexData();
   renderHeader();
   buildFilterUI();
   wire();
   const h = (location.hash || '').replace('#', '').split(/[&?]/)[0];
   if (h && document.querySelector('.tab[data-tab="' + h + '"]')) state.tab = h;
   render();
+}
+
+/* Build the one-time lookup tables: the search box filters on every keystroke and
+   every table row can open the detail modal. */
+function indexData() {
+  const byId = new Map();
+  for (const p of PROJECTS) {
+    p._hay = (p.name + ' ' + p.promoter + ' ' + p.regNo + ' ' + p.village + ' ' + p.tehsil).toUpperCase();
+    byId.set(String(p.id), p);
+  }
+  projectsById = byId;
 }
 
 function renderHeader() {
@@ -190,10 +214,7 @@ function filtered() {
     if (state.maxUnits != null && (u == null || u > state.maxUnits)) return false;
     if (state.casesOnly && !(p.casesProject + p.casesPromoter)) return false;
     if (state.plotted !== 'any' && (state.plotted === 'plotted') !== !!p.isPlotted) return false;
-    if (q) {
-      const hay = (p.name + ' ' + p.promoter + ' ' + p.regNo + ' ' + p.village + ' ' + p.tehsil).toUpperCase();
-      if (!hay.includes(q)) return false;
-    }
+    if (q && !(p._hay || '').includes(q)) return false;
     return true;
   });
 }
@@ -215,19 +236,20 @@ function render() {
   });
   $$('.view').forEach(v => v.classList.toggle('on', v.id === 'view-' + state.tab));
   const rows = filtered();
+  const cases = casesFor(rows);        // one pass per render, shared by KPI + cases tab
   const stale = $('#staleBar');
   if (stale) {
     const note = stalenessNotice();
     stale.innerHTML = note ? note.replace('class="stale"', 'class="stale bar"') : '';
     stale.style.display = note ? '' : 'none';
   }
-  renderKpis(rows);
+  renderKpis(rows, cases);
   if (state.tab === 'overview') renderOverview(rows);
   if (state.tab === 'projects') renderProjects(rows);
   if (state.tab === 'qpr') renderQpr(rows);
   if (state.tab === 'promoters') renderPromoters(rows);
   if (state.tab === 'pivot') renderPivot(rows);
-  if (state.tab === 'cases') renderCases(rows);
+  if (state.tab === 'cases') renderCases(cases);
   if (state.tab === 'agents') renderAgents();
   if (state.tab === 'quality') renderQuality();
   $$('.tbl-wrap').forEach(markScrollable);
@@ -240,12 +262,14 @@ function render() {
 
 function activeFilterChips() {
   const out = [];
-  const add = (label, fn) => out.push(`<button class="chip" data-clear="${fn}">${label} ×</button>`);
-  if (state.q) add('search: ' + esc(state.q), 'q');
-  state.cats.forEach(c => add(esc(c), 'cat:' + c));
-  state.statuses.forEach(c => add(esc(statusLabel(c)), 'status:' + c));
-  state.tehsils.forEach(c => add(esc(c), 'tehsil:' + c));
-  state.prom.forEach(c => add(esc(c), 'prom:' + c));
+  // both the visible label and the data-clear value are escaped: a tehsil or
+  // promoter name from the portal is data, not markup
+  const add = (label, fn) => out.push(`<button class="chip" data-clear="${esc(fn)}">${esc(label)} ×</button>`);
+  if (state.q) add('search: ' + state.q, 'q');
+  state.cats.forEach(c => add(c, 'cat:' + c));
+  state.statuses.forEach(c => add(statusLabel(c), 'status:' + c));
+  state.tehsils.forEach(c => add(c, 'tehsil:' + c));
+  state.prom.forEach(c => add(c, 'prom:' + c));
   if (state.year) add('year: ' + state.year, 'year');
   if (state.dateFrom || state.dateTo) add(`${state.dateFrom || '…'} → ${state.dateTo || '…'}`, 'dates');
   if (state.minArea != null || state.maxArea != null) add(`area ${state.minArea ?? 0}–${state.maxArea ?? '∞'} m²`, 'area');
@@ -257,12 +281,12 @@ function activeFilterChips() {
 
 function sum(rows, f) { return rows.reduce((a, r) => a + (f(r) || 0), 0); }
 
-function renderKpis(rows) {
+function renderKpis(rows, cases) {
   const plotted = rows.filter(r => r.isPlotted).length;
   const gh = rows.filter(r => !r.isPlotted).length;
   const units = sum(rows, r => r.units);
   const plots = sum(rows, r => r.plotCount);
-  const cases = casesFor(rows).length;
+  const nCases = cases.length;
   const filled = (f) => rows.length ? Math.round(100 * rows.filter(r => r[f]).length / rows.length) : 0;
   const k = [
     ['Projects', n0(rows.length), `${n0(gh)} with units · ${n0(plotted)} plot layouts`, false],
@@ -271,7 +295,7 @@ function renderKpis(rows) {
     ['Plots', n0(plots), `registered plots · ${filled('plotCount')}% filed`, false],
     ['Declared area', area(sum(rows, r => r.area)),
       `built-up / saleable ${areaUnit()} · ${n0(rows.filter(r => (r.area || 0) > 0).length)} of ${n0(rows.length)} filed`, false],
-    ['Cases', n0(cases), 'statewide register · builder-level', cases > 0],
+    ['Cases', n0(nCases), 'statewide register · builder-level', nCases > 0],
   ];
   $('#kpis').innerHTML = k.map(([a, b, c, hot]) =>
     `<div class="fig${hot ? ' is-accent' : ''}"><div class="k">${a}</div>` +
@@ -549,9 +573,18 @@ function quartersSince(code) {
   const m = /^(\d{4})Q([1-4])$/.exec(code || '');
   if (!m) return null;
   const endQ = (+m[1]) * 4 + (+m[2] - 1);          // quarter index of the quarter reported
-  const asof = new Date(META.asOf || Date.now());
-  const nowQ = asof.getUTCFullYear() * 4 + Math.floor(asof.getUTCMonth() / 3);
-  return Math.max(0, nowQ - endQ);
+  return Math.max(0, nowQuarter() - endQ);
+}
+
+// The register's own build quarter, computed once. Sorting 2,400 rows calls
+// quartersSince() thousands of times and used to rebuild this Date every call.
+let _nowQ = null;
+function nowQuarter() {
+  if (_nowQ == null) {
+    const asof = new Date(META.asOf || Date.now());
+    _nowQ = asof.getUTCFullYear() * 4 + Math.floor(asof.getUTCMonth() / 3);
+  }
+  return _nowQ;
 }
 
 function staleness(n) {
@@ -633,13 +666,13 @@ function renderQpr(rows) {
       <td class="wrap" style="max-width:190px;overflow:hidden;text-overflow:ellipsis" title="${esc(p.promoter)}">${esc(p.promoter)}</td>
       <td>${esc(p.tehsil)}</td>
       <td>${p.qprQ ? esc((p.qprQuarter || '').replace(',', ' ·')) : '<span class="dim">–</span>'}</td>
-      <td class="mono">${p.qprFiled || '<span class="dim">–</span>'}</td>
+      <td class="mono">${p.qprFiled ? esc(p.qprFiled) : '<span class="dim">–</span>'}</td>
       <td>${staleness(n)}</td>
       <td class="r">${p.sold == null ? '<span class="dim">–</span>' : n0(p.sold)}</td>
       <td class="r">${p.unsold == null ? '<span class="dim">–</span>' : n0(p.unsold)}</td>
       <td class="r">${p.pctSold == null ? '<span class="dim">–</span>' : p.pctSold + '%'}</td>
       <td class="r">${p.constPct == null ? '<span class="dim">–</span>' : p.constPct + '%'}</td>
-      <td class="mono">${p.aprYear || '<span class="dim">–</span>'}</td>
+      <td class="mono">${p.aprYear ? esc(p.aprYear) : '<span class="dim">–</span>'}</td>
     </tr>`;
   }).join('');
 
@@ -689,7 +722,7 @@ function renderProjects(rows) {
     <td class="mono">${p.regDate || '–'}</td>
     <td>${esc(p.tehsil)}</td>
     <td class="r">${area(p.landArea)}</td>
-    <td class="r" title="${p.areaSrc ? 'as filed: ' + p.areaSrc : 'not filed'}">${area(p.area)}</td>
+    <td class="r" title="${esc(p.areaSrc ? 'as filed: ' + p.areaSrc : 'not filed')}">${area(p.area)}</td>
     <td class="r">${n0(p.units)}</td>
     <td class="r">${n0(p.plotCount)}</td>
     <td class="r" title="${p.qprQ ? 'QPR ' + esc(p.qprQuarter || p.qprQ) : 'no QPR filed'}">${p.sold == null ? '<span class="dim">–</span>' : n0(p.sold)}</td>
@@ -725,18 +758,15 @@ function renderProjects(rows) {
 
 /* ---------------------------------------------------------------- promoters */
 function renderPromoters(rows) {
-  const allow = new Set(rows.map(r => r.promoterKey));
   const agg = new Map();
   rows.forEach(r => {
     const k = r.promoterKey || '(UNNAMED)';
     let x = agg.get(k);
-    if (!x) { x = { key: k, name: r.promoter || k, n: 0, area: 0, land: 0, units: 0, plots: 0, cost: 0, cases: 0, cats: {}, first: null, last: null, ids: [] }; agg.set(k, x); }
+    if (!x) { x = { key: k, name: r.promoter || k, n: 0, area: 0, land: 0, units: 0, plots: 0, cost: 0, cases: 0, first: null, last: null }; agg.set(k, x); }
     x.n++; x.area += r.area || 0; x.land += r.landArea || 0;
     x.units += r.units || 0; x.plots += r.plotCount || 0; x.cost += r.totalCost || 0;
     x.cases += r.casesProject + r.casesPromoter;
-    x.cats[r.cat] = (x.cats[r.cat] || 0) + 1;
     if (r.regDate) { x.first = !x.first || r.regDate < x.first ? r.regDate : x.first; x.last = !x.last || r.regDate > x.last ? r.regDate : x.last; }
-    x.ids.push(r.id);
   });
   let list = Array.from(agg.values());
   const s = state.pSort;
@@ -873,8 +903,7 @@ function casesFor(rows) {
   });
 }
 
-function renderCases(rows) {
-  const list = casesFor(rows);
+function renderCases(list) {
   const head = ['#', 'Case', 'Respondent', 'Project named in filing', 'Complainant', 'Status id', 'Match', 'Updated'];
   $('#tblCases').innerHTML = `<table><thead><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr></thead>
     <tbody>${list.map(c => `<tr>
@@ -884,7 +913,7 @@ function renderCases(rows) {
       <td class="wrap" style="max-width:200px" title="${esc(c.project || '')}">${esc((c.project || '').slice(0, 40))}</td>
       <td class="wrap" style="max-width:160px">${esc(c.citizen || '')}</td>
       <td class="r mono">${esc(c.statusId)}</td>
-      <td><span class="pill ${c.match.type === 'project' ? 'pl' : 'cm'}">${c.match.type}</span></td>
+      <td><span class="pill ${c.match.type === 'project' ? 'pl' : 'cm'}">${esc(c.match.type)}</span></td>
       <td class="mono dim">${esc(c.updated || '')}</td>
     </tr>`).join('')}</tbody></table>`;
   $('#caseCount').innerHTML = `${n0(list.length)} cases linked to the current selection ` +
@@ -894,10 +923,23 @@ function renderCases(rows) {
 }
 
 /* ------------------------------------------------------------------- agents */
+let agentsError = '';
+
 async function renderAgents() {
   if (!AGENTS) {
-    const r = await fetch('data/agents.json');
-    AGENTS = await r.json();
+    try {
+      const r = await fetch('data/agents.json');
+      if (!r.ok) throw new Error('agents.json ' + r.status);
+      AGENTS = await r.json();
+    } catch (e) {
+      AGENTS = [];
+      agentsError = e.message;      // do not re-fetch (and re-fail) on every render
+    }
+  }
+  if (agentsError) {
+    $('#tblAgents').innerHTML = '<p class="empty">The agent register could not be loaded.</p>';
+    $('#agentCount').textContent = 'Agent register unavailable';
+    return;
   }
   const q = state.q.trim().toUpperCase();
   const list = AGENTS.filter(a => !q || (a.name || '').toUpperCase().includes(q) || (a.cert || '').includes(q));
@@ -944,7 +986,7 @@ function renderQuality() {
 
 /* ------------------------------------------------------------------- modal */
 async function openDetail(id) {
-  const p = PROJECTS.find(x => String(x.id) === String(id));
+  const p = projectsById.get(String(id));
   if (!p) return;
   const bg = $('#modalBg');
   bg.classList.add('on');
@@ -953,8 +995,11 @@ async function openDetail(id) {
   let det = detailCache.get(p.id);
   if (!det) {
     try {
-      const r = await fetch('data/detail/' + p.id + '.json');
+      const r = await fetch('data/detail/' + encodeURIComponent(p.id) + '.json');
       det = await r.json();
+      // keep the cache small: detail payloads are tens of KB each and a reader
+      // may open hundreds of projects in one session
+      if (detailCache.size >= DETAIL_CACHE_MAX) detailCache.delete(detailCache.keys().next().value);
       detailCache.set(p.id, det);
     } catch (e) { det = null; }
   }
@@ -1001,7 +1046,7 @@ async function openDetail(id) {
     <button class="x" id="mClose" aria-label="Close project detail">Close</button>
     <h2>${esc(p.name)}</h2>
     <div class="sub">${esc(p.promoter)} · ${esc(p.cat)} · ${esc(p.regNo)} ·
-      <a href="https://rera.rajasthan.gov.in/ProjectDetail?id=${esc(p.encId || '')}&type=U" target="_blank" rel="noopener">portal page ↗</a></div>
+      <a href="https://rera.rajasthan.gov.in/ProjectDetail?id=${esc(p.encId || '')}&type=U" target="_blank" rel="noopener noreferrer">portal page ↗</a></div>
 
     <div class="kv">${kv.map(([a, b]) => `<div><span>${a}</span><span>${esc(b)}</span></div>`).join('')}</div>
 
@@ -1040,13 +1085,13 @@ async function openDetail(id) {
       }
       const rows = hist.map(x => `<tr>
         <td>${esc(x.quarter || '–')}</td>
-        <td class="mono">${x.filedOn || '–'}</td>
+        <td class="mono">${x.filedOn ? esc(x.filedOn) : '–'}</td>
         <td class="r">${x.booked == null ? '–' : n0(x.booked)}</td>
         <td class="r">${x.unbooked == null ? '–' : n0(x.unbooked)}</td>
         <td class="r">${x.pctBooked == null ? '–' : x.pctBooked + '%'}</td>
         <td class="r">${x.constPct == null ? '–' : x.constPct + '%'}</td></tr>`).join('');
       return `<p class="mini dim" style="margin:0 0 6px">${n0(p.qprFilings || hist.length)} quarterly filing${(p.qprFilings || hist.length) === 1 ? '' : 's'} on file
-        · latest ${esc(p.qprQuarter || '')}${p.qprFiled ? ' filed ' + p.qprFiled : ''}
+        · latest ${esc(p.qprQuarter || '')}${p.qprFiled ? ' filed ' + esc(p.qprFiled) : ''}
         ${p.aprYear ? '· last annual report FY ' + esc(p.aprYear) : '· no annual report'}
         ${p.sanctioned != null ? '· ' + n0(p.sanctioned) + ' sanctioned' : ''}</p>
       <table class="mini"><thead><tr><th>Quarter reported</th><th>Filed</th>
@@ -1077,7 +1122,7 @@ async function openDetail(id) {
       <table class="mini"><thead><tr><th>Case</th><th>Respondent</th><th>Status</th><th>Match</th></tr></thead>
       <tbody>${cases.map(c => `<tr><td class="mono">${esc((c.no || '').replace('RAJ-RERA-C-N-', ''))}</td>
         <td class="wrap">${esc((c.respondent || '').slice(0, 40))}</td><td class="mono">${esc(c.statusId)}</td>
-        <td><span class="pill ${c.match.type === 'project' ? 'pl' : 'cm'}">${c.match.type}</span></td></tr>`).join('')}
+        <td><span class="pill ${c.match.type === 'project' ? 'pl' : 'cm'}">${esc(c.match.type)}</span></td></tr>`).join('')}
       </tbody></table></div>` : ''}
     ${det && det.remark ? `<h4>Promoter remark on file</h4><p class="mini dim" style="margin:0">${esc(det.remark)}</p>` : ''}
   `;
@@ -1090,22 +1135,30 @@ function closeDetail() {
 }
 
 /* --------------------------------------------------------------------- csv */
+// RFC 4180 quoting. The old version HTML-escaped the unitMix JSON, so an
+// exported cell could read `&quot;2BHK&quot;` instead of `"2BHK"`.
+function csvCell(v) {
+  const s = v == null ? '' : String(v);
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
 function exportCsv() {
   const rows = filtered();
   const cols = ['id', 'name', 'cat', 'status', 'app', 'regNo', 'regDate', 'promoter', 'promoterType',
     'tehsil', 'village', 'pin', 'landArea', 'openSpace', 'area', 'areaSrc', 'saleable', 'builtUp', 'buildings',
     'bSanctioned', 'bUnsanctioned', 'blocks', 'units', 'plotCount', 'carpetMin', 'carpetMax',
     'plotMin', 'plotMax', 'landCost', 'totalCost', 'casesProject', 'casesPromoter', 'docs'];
-  const head = cols.join(',') + ',unitMix';
-  const body = rows.map(r => cols.map(c => {
-    const v = r[c];
-    return v == null ? '' : (typeof v === 'string' && /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v);
-  }).join(',') + ',"' + esc(JSON.stringify(r.unitMix || {})).replace(/"/g, '""') + '"').join('\n');
-  const blob = new Blob([head + '\n' + body], { type: 'text/csv' });
+  const lines = [cols.join(',') + ',unitMix'];
+  for (const r of rows) {
+    lines.push(cols.map(c => csvCell(r[c])).join(',') + ',' + csvCell(JSON.stringify(r.unitMix || {})));
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
+  a.href = url;
   a.download = `jaipur-rera-${rows.length}-projects.csv`;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
   toast(`Exported ${n0(rows.length)} rows`);
 }
 
