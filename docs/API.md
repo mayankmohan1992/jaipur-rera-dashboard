@@ -25,6 +25,9 @@ X-API-KEY: MySuperSecretApiKey_123
 
 Without it the API answers `401` with the body `API Key missing`.
 
+The key is the portal's own public web key, not a credential for this project; the crawler reads
+it from `RERA_API_KEY` (defaulting to the same literal) so it can be rotated without a code change.
+
 Recommended headers for everything else (the MVC actions are picky about a same-site referer):
 
 ```
